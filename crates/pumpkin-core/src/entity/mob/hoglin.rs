@@ -3,13 +3,18 @@ use std::sync::{Arc, Weak};
 
 use pumpkin_data::BlockState;
 use pumpkin_data::attributes::Attributes;
-use pumpkin_data::entity::EntityType;
+use pumpkin_data::damage::DamageType;
+use pumpkin_data::effect::StatusEffect;
+use pumpkin_data::entity::{EntityStatus, EntityType};
+use pumpkin_data::potion::Effect;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_protocol::bedrock::server::ActorEventID;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
 
+use crate::enchantment::EnchantmentHelper;
 use crate::entity::mob::spawn::SpawnGroupData;
 use crate::entity::{
     Entity, EntityBase,
@@ -20,8 +25,12 @@ use crate::entity::{
         swim::SwimGoal, wander_around::WanderAroundGoal,
     },
     mob::{Mob, MobEntity},
+    y_rot,
 };
 use crate::world::World;
+
+/// Vanilla `Vec3.normalize` returns `ZERO` below this length instead of normalizing.
+const NORMALIZE_EPSILON: f64 = 1.0E-5;
 
 pub struct HoglinEntity {
     pub mob_entity: MobEntity,
@@ -149,6 +158,15 @@ impl HoglinEntity {
 
         if let Some(living) = zoglin.get_living_entity() {
             living.set_health(self.mob_entity.living_entity.health.load());
+            living.add_effect(Effect {
+                effect_type: &StatusEffect::NAUSEA,
+                duration: 200,
+                amplifier: 0,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+                blend: false,
+            });
         }
 
         if let Some(custom_name) = &**entity.custom_name.load() {
@@ -269,26 +287,93 @@ impl Mob for HoglinEntity {
         }
     }
 
-    fn on_attack(&self, target: &dyn EntityBase) {
-        // Vanilla HoglinBase.hurtAndThrowTarget: babies don't throw.
-        if self.is_baby() {
-            return;
+    fn do_hurt_target(&self, target: &dyn EntityBase) -> bool {
+        if target.get_living_entity().is_none() {
+            return false;
         }
-        throw_target(&self.mob_entity.living_entity.entity, target);
+        let entity = self.get_entity();
+        entity.world.load().send_entity_status(
+            entity,
+            EntityStatus::StartAttacking,
+            ActorEventID::StartAttacking,
+        );
+        self.make_sound(Sound::EntityHoglinAttack);
+        hurt_and_throw_target(self, target)
+    }
+
+    fn blocked_by_item(&self, defender: &dyn EntityBase) {
+        if !self.is_baby() {
+            throw_target(self, defender);
+        }
     }
 }
 
-/// Vanilla `HoglinBase.throwTarget`, shared with zoglins.
-pub fn throw_target(attacker: &Entity, target: &dyn EntityBase) {
-    let my_pos = attacker.pos.load();
+/// Vanilla `HoglinBase.hurtAndThrowTarget`, shared by hoglins and zoglins.
+pub fn hurt_and_throw_target(body: &dyn Mob, target: &dyn EntityBase) -> bool {
+    let living = &body.get_mob_entity().living_entity;
+    let attack_damage = living.get_attribute_value(&Attributes::ATTACK_DAMAGE) as f32;
+    let actual_damage = if !living.is_baby() && attack_damage as i32 > 0 {
+        attack_damage / 2.0 + body.get_random().random_range(0..attack_damage as i32) as f32
+    } else {
+        attack_damage
+    };
+
+    let hurt = target.damage_with_context(
+        target,
+        actual_damage,
+        DamageType::MOB_ATTACK,
+        None,
+        Some(body),
+        Some(body),
+    );
+    if hurt {
+        let weapon = living.held_item(body);
+        EnchantmentHelper::on_post_attack(body, target, &weapon, DamageType::MOB_ATTACK);
+        if !living.is_baby() {
+            throw_target(body, target);
+        }
+    }
+    hurt
+}
+
+/// Vanilla `HoglinBase.throwTarget`, shared by hoglins and zoglins.
+pub fn throw_target(body: &dyn Mob, target: &dyn EntityBase) {
+    let Some(body_living) = body.get_living_entity() else {
+        return;
+    };
+    let Some(target_living) = target.get_living_entity() else {
+        return;
+    };
+    let knockback_power = body_living.get_attribute_value(&Attributes::ATTACK_KNOCKBACK);
+    let knockback_resistance = target_living.get_attribute_value(&Attributes::KNOCKBACK_RESISTANCE);
+    let effective_knockback_power = knockback_power - knockback_resistance;
+    if effective_knockback_power <= 0.0 {
+        return;
+    }
+
+    let body_pos = body.get_entity().pos.load();
     let target_pos = target.get_entity().pos.load();
-    let dx = target_pos.x - my_pos.x;
-    let dz = target_pos.z - my_pos.z;
-    let dist = dx.hypot(dz).max(0.001);
-    let vel = target.get_entity().velocity.load();
-    target.get_entity().velocity.store(Vector3::new(
-        vel.x + (dx / dist) * 0.5,
-        0.5,
-        vel.z + (dz / dist) * 0.5,
+    let xd = target_pos.x - body_pos.x;
+    let zd = target_pos.z - body_pos.z;
+
+    let mut random = body.get_random();
+    let horizontal_push_angle = random.random_range(0..21) - 10;
+    let horizontal_scale =
+        effective_knockback_power * f64::from(random.random::<f32>() * 0.5 + 0.2);
+    // Vanilla `Vec3.normalize` returns zero below 1e-5, while `Vector3::normalize` still normalizes.
+    let horizontal_push = if xd.hypot(zd) < NORMALIZE_EPSILON {
+        Vector3::new(0.0, 0.0, 0.0)
+    } else {
+        y_rot(
+            Vector3::new(xd, 0.0, zd).normalize() * horizontal_scale,
+            (horizontal_push_angle as f32).to_radians(),
+        )
+    };
+    let vertical_scale = effective_knockback_power * f64::from(random.random::<f32>()) * 0.5;
+
+    target.get_entity().add_velocity(Vector3::new(
+        horizontal_push.x,
+        vertical_scale,
+        horizontal_push.z,
     ));
 }
