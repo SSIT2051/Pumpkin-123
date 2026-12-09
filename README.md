@@ -35,6 +35,25 @@ Or grab a prebuilt binary from the [Download page](https://pumpkinmc.org/downloa
 
 Prebuilt Linux binaries require glibc. Alpine Linux uses musl, so the binaries do not run on a standard Alpine installation. On an Alpine host with Docker, use the [official Pumpkin container image](https://docs.pumpkinmc.org/#docker), which includes a glibc-based userspace.
 
+### Build this fork on your laptop
+
+The commands above install the upstream release. To build this fork from source instead, for example to test the `feat/zoglin-brain-parity` branch, run one of these. Cargo is required; the script prints the rustup command if it is missing.
+
+```sh
+# master
+curl -sSfL https://raw.githubusercontent.com/SSIT2051/Pumpkin-123/docs/fork-install/install-from-source.sh | sh
+
+# a specific branch
+curl -sSfL https://raw.githubusercontent.com/SSIT2051/Pumpkin-123/docs/fork-install/install-from-source.sh | sh -s -- feat/zoglin-brain-parity
+```
+
+The script clones into `~/pumpkin-123` (override with `PUMPKIN_DIR`) and builds a debug binary with `cargo build -p pumpkin`. The first build takes several minutes. Then start the server from an empty directory, because it writes its config and world files into the working directory:
+
+```sh
+mkdir -p ~/pumpkin-server && cd ~/pumpkin-server
+~/pumpkin-123/target/debug/pumpkin
+```
+
 ## Goals
 
 - **Performance**: Leveraging multi-threading for maximum speed and efficiency.
